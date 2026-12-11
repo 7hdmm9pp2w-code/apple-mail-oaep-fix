@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smime-rewrap"
+dynamic = ["version"]
+description = "Re-wrap RSA-OAEP encrypted S/MIME mail (e.g. from SEPPmail gateways) in your IMAP mailbox so Apple Mail can read it"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "7hdmm9pp2w-code" }]
+keywords = ["s/mime", "smime", "apple mail", "rsa-oaep", "imap", "openssl", "seppmail"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Topic :: Communications :: Email",
+    "Topic :: Security :: Cryptography",
+]
+
+[project.urls]
+Homepage = "https://github.com/7hdmm9pp2w-code/apple-mail-oaep-fix"
+Issues = "https://github.com/7hdmm9pp2w-code/apple-mail-oaep-fix/issues"
+Changelog = "https://github.com/7hdmm9pp2w-code/apple-mail-oaep-fix/blob/main/CHANGELOG.md"
+
+[project.scripts]
+smime-rewrap = "smime_rewrap:main"
+
+[tool.setuptools]
+py-modules = ["smime_rewrap"]
+
+[tool.setuptools.dynamic]
+version = { attr = "smime_rewrap.__version__" }
+
+[tool.ruff]
+target-version = "py39"

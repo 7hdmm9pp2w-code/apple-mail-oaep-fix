@@ -1,0 +1,36 @@
+# Changelog
+
+All notable changes to this project are documented in this file. The format
+is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
+project uses [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-11
+
+First public release.
+
+### Added
+
+- `smime-rewrap`: finds S/MIME messages in an IMAP mailbox whose key is
+  transported only with RSAES-OAEP, which Apple Mail cannot decrypt. It
+  re-encrypts them to your own certificate with RSA PKCS#1 v1.5 key
+  transport and stores the copy with the original headers, flags and date.
+  The original goes to an archive folder.
+- Cross-check before anything changes: the new object must carry PKCS#1
+  v1.5 and decrypt byte-for-byte to the same content.
+- Built-in DER/BER parser for recipient infos (including BER with
+  indefinite length), matching by serial number or Subject Key Identifier.
+- Modes `--run`, `--dry-run`, `--selftest`, `--file` (offline),
+  `--retry-failed`, `--install`/`--uninstall` (LaunchAgent), one-off
+  `--days`/`--folder`.
+- INI configuration file (`~/.config/smime-rewrap/config.ini`) with
+  multiple identities, and secrets read from the macOS keychain.
+- `legacy_rewrap_headers` to recognise marker headers of an earlier setup.
+- Check that the server allows custom IMAP keywords before processing a
+  folder.
+- `pyproject.toml` for installation with pipx (`smime-rewrap` command).
+- Test suite (offline and IMAP against Dovecot) and CI on Ubuntu and macOS.
+
+[Unreleased]: https://github.com/7hdmm9pp2w-code/apple-mail-oaep-fix/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/7hdmm9pp2w-code/apple-mail-oaep-fix/releases/tag/v0.1.0

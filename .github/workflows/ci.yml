@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux, Python ${{ matrix.python }} (offline + IMAP/Dovecot)
+    # Pinned: the Dovecot 2.3 test configuration does not work with Dovecot 2.4
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install Dovecot
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dovecot-imapd
+      - name: Versions
+        run: |
+          python --version
+          openssl version
+          /usr/sbin/dovecot --version
+      - name: Tests
+        run: python tests/test_smime_rewrap.py -v
+      - name: Package
+        run: |
+          python -m pip install .
+          smime-rewrap --version
+
+  lint:
+    name: vermin + ruff
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install vermin ruff
+      - name: Minimum Python version (3.9)
+        run: vermin -t=3.9- --violations --no-tips smime_rewrap.py tests/test_smime_rewrap.py
+      - name: ruff
+        run: ruff check .
+
+  macos:
+    name: macOS (offline tests, Homebrew OpenSSL 3)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: OpenSSL 3 from Homebrew
+        run: |
+          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+      - name: Versions
+        run: |
+          python --version
+          openssl version
+      - name: Tests
+        run: python tests/test_smime_rewrap.py -v

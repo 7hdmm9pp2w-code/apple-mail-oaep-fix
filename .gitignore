@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.ruff_cache/
+
+# Never commit real mail, keys, certificates, logs or local configuration
+*.eml
+*.p7m
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+config.ini
