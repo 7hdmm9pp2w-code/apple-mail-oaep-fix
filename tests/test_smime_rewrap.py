@@ -312,7 +312,7 @@ class OfflineTests(unittest.TestCase):
                 self.assertIn(reason, r.stderr)
 
     def test_already_rewrapped_is_skipped(self):
-        r, out = self.file_run("oaep")
+        _, out = self.file_run("oaep")
         path = os.path.join(self.fx.msgs, "again.eml")
         with open(path, "wb") as f:
             f.write(out)
@@ -562,9 +562,9 @@ cert = /abs/new.pem
 
     def test_install_refused_off_macos(self):
         self.rw.load_config(self.write(self.MINIMAL))
-        with mock.patch.object(sys, "platform", "linux"):
-            with self.assertRaises(self.rw.RewrapError):
-                self.rw.install()
+        with mock.patch.object(sys, "platform", "linux"), \
+                self.assertRaises(self.rw.RewrapError):
+            self.rw.install()
 
 
 def free_port():
@@ -741,9 +741,9 @@ userdb {{
         m = self.imap()
         m.append("INBOX", None, None, self.fx.emls["oaep_b_only"])
         m.logout()
-        bad = dict(identities=[("b", self.fx.b_key, self.fx.b_cert, "id-b")],
-                   general={"rewrap_identity": "b"},
-                   secrets={"test-keys|id-b": "wrong", "imap|me": "pw"})
+        bad = {"identities": [("b", self.fx.b_key, self.fx.b_cert, "id-b")],
+               "general": {"rewrap_identity": "b"},
+               "secrets": {"test-keys|id-b": "wrong", "imap|me": "pw"}}
         self.run_rw("--run", **bad)
         self.run_rw("--run", **bad)
         st = self.state("INBOX")["MID-oaep_b_only@example.org"]

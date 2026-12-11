@@ -37,3 +37,10 @@ version = { attr = "smime_rewrap.__version__" }
 
 [tool.ruff]
 target-version = "py39"
+
+[tool.ruff.lint]
+# Pinned to the classic error rules (syntax errors, undefined names, unused
+# imports, ...) so that new ruff releases with wider defaults do not turn
+# style preferences into CI failures. The code deliberately uses %-formatting
+# and checks subprocess return codes itself.
+select = ["E4", "E7", "E9", "F"]

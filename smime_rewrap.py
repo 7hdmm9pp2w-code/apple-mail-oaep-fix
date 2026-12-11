@@ -332,7 +332,7 @@ def cms_recipients(der: bytes):
 
     Returns (is_enveloped, [ {kind, serial, issuer, ski, alg} ... ]).
     """
-    t, cs, ce, _ = tlv(der, 0)
+    _, cs, ce, _ = tlv(der, 0)
     top = children(der, cs, ce)
     if len(top) < 2 or top[0][0] != 0x06:
         raise ValueError("not a CMS ContentInfo")
@@ -371,7 +371,7 @@ def cert_ident(pem_path: str):
     with open(pem_path, "rb") as f:
         data = f.read()
     m = re.search(rb"-----BEGIN CERTIFICATE-----(.+?)-----END CERTIFICATE-----",
-                  data, re.S)
+                  data, re.DOTALL)
     der = base64.b64decode(m.group(1)) if m else data
     _, cs, ce, _ = tlv(der, 0)
     tbs = children(der, cs, ce)[0]
@@ -470,8 +470,8 @@ def header_value(fields, name: bytes) -> str:
 
 def is_smime_encrypted(fields) -> bool:
     ct = header_value(fields, b"content-type").lower()
-    return ct.startswith("application/pkcs7-mime") or \
-        ct.startswith("application/x-pkcs7-mime")
+    return ct.startswith(("application/pkcs7-mime",
+                          "application/x-pkcs7-mime"))
 
 
 def run_openssl(args, stdin: bytes = b"") -> subprocess.CompletedProcess:
