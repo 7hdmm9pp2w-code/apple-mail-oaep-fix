@@ -211,15 +211,18 @@ class Fixture:
             cp.write(f)
         return path
 
-    def run(self, *args, config=None, secrets=None):
+    def run(self, *args, config=None, secrets=None, stdin_text=None):
         env = dict(os.environ)
         env.pop("SMIME_REWRAP_CONFIG", None)
         env["XDG_CONFIG_HOME"] = self.dir
         env["SMIME_REWRAP_TEST_SECRETS"] = json.dumps(
             self.secrets if secrets is None else secrets)
         cmd = [sys.executable, SCRIPT, "--config", config or self.config()] + list(args)
+        if stdin_text is None:
+            return subprocess.run(cmd, capture_output=True, text=True, env=env,
+                                  stdin=subprocess.DEVNULL, timeout=120)
         return subprocess.run(cmd, capture_output=True, text=True, env=env,
-                              stdin=subprocess.DEVNULL, timeout=120)
+                              input=stdin_text, timeout=120)
 
     def verify_rewrapped(self, tc, raw_out, raw_in):
         """Common checks for a re-wrapped message."""
@@ -565,6 +568,132 @@ cert = /abs/new.pem
         with mock.patch.object(sys, "platform", "linux"), \
                 self.assertRaises(self.rw.RewrapError):
             self.rw.install()
+
+
+class InitTests(unittest.TestCase):
+    """The --init setup assistant. The keychain is never touched: the test
+    secrets variable switches it to test mode."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fx = Fixture()
+        cls.rw = load_module()
+        cls.p12 = os.path.join(cls.fx.pki, "a.p12")
+        ossl("pkcs12", "-export", "-in", cls.fx.a_cert, "-inkey", cls.fx.a_key,
+             "-out", cls.p12, "-passout", "pass:export-pw")
+        # Like older exports from Keychain Access (needs OpenSSL's legacy
+        # provider to create; skipped if it is not available)
+        cls.p12_legacy = os.path.join(cls.fx.pki, "a-legacy.p12")
+        r = ossl("pkcs12", "-export", "-legacy", "-in", cls.fx.a_cert,
+                 "-inkey", cls.fx.a_key, "-out", cls.p12_legacy,
+                 "-passout", "pass:export-pw", check=False)
+        if r.returncode != 0:
+            cls.p12_legacy = None
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.fx.cleanup()
+
+    @staticmethod
+    def lines(*answers):
+        return "\n".join(answers) + "\n"
+
+    def assert_key_matches(self, key, passphrase, cert):
+        pub = ossl("pkey", "-in", key, "-passin", "pass:" + passphrase,
+                   "-pubout").stdout
+        self.assertEqual(pub, ossl("x509", "-in", cert, "-noout",
+                                   "-pubkey").stdout)
+
+    def test_init_pem_two_identities(self):
+        path = os.path.join(self.fx.dir, "init-pem", "config.ini")
+        r = self.fx.run("--init", config=path, stdin_text=self.lines(
+            "imap.example.net", "", "me@example.net", "INBOX, Lists/Crypto", "",
+            # identity 1: default name, PEM key, certificate next to it, more
+            "", self.fx.a_key, "", "y",
+            # identity 2: default name, encrypted key, default keychain account
+            "", self.fx.b_key, "", "", "",
+            # rewrap identity, self-test
+            "", "n"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        c = self.rw.load_config(path)
+        self.assertEqual(c["imap_host"], "imap.example.net")
+        self.assertEqual(c["imap_port"], 993)
+        self.assertIs(c["imap_ssl"], True)
+        self.assertEqual(c["imap_user"], "me@example.net")
+        self.assertEqual(c["folders"], ["INBOX", "Lists/Crypto"])
+        self.assertEqual(c["archive_folder"], "SMIME-Originals")
+        self.assertEqual(c["rewrap_identity"], "current")
+        self.assertEqual(c["identities"], [
+            ("current", self.fx.a_key, self.fx.a_cert, ""),
+            ("previous", self.fx.b_key, self.fx.b_cert, "smime-previous")])
+        self.assertIn("Test mode: keychain not changed (the IMAP app password)",
+                      r.stdout)
+        self.assertIn("Test mode: keychain not changed (the passphrase of key "
+                      "'previous')", r.stdout)
+        self.assertIn("smime-rewrap --config '%s' --dry-run" % path, r.stdout)
+
+    def test_init_keeps_existing_config(self):
+        path = self.fx.config()
+        with open(path) as f:
+            before = f.read()
+        r = self.fx.run("--init", config=path, stdin_text="\n")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Nothing changed", r.stdout)
+        with open(path) as f:
+            self.assertEqual(f.read(), before)
+
+    def test_init_aborts_cleanly(self):
+        path = os.path.join(self.fx.dir, "init-abort", "config.ini")
+        r = self.fx.run("--init", config=path, stdin_text="imap.example.net\n")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Aborted.", r.stdout)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertFalse(os.path.exists(path))
+
+    def test_init_p12(self):
+        path = os.path.join(self.fx.dir, "init-p12", "config.ini")
+        answers = ["imap.example.net", "", "me@example.net", "", "",
+                   "", self.p12, "", "",   # name, .p12, keychain account, more
+                   "n"]                    # self-test
+        passwords = ["export-pw", "new-key-pw", "new-key-pw"]
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"SMIME_REWRAP_TEST_SECRETS": "{}"}), \
+                mock.patch("builtins.input", side_effect=answers), \
+                mock.patch.object(self.rw.getpass, "getpass",
+                                  side_effect=passwords), \
+                contextlib.redirect_stdout(out):
+            rc = self.rw.init_wizard(path)
+        self.assertEqual(rc, 0, out.getvalue())
+        c = self.rw.load_config(path)
+        name, key, cert, account = c["identities"][0]
+        dest = os.path.join(os.path.dirname(path), "keys", "current")
+        self.assertEqual((name, key, cert, account), (
+            "current", os.path.join(dest, "privatekey.pem"),
+            os.path.join(dest, "cert.pem"), "smime-current"))
+        self.assertEqual(os.stat(key).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(dest).st_mode & 0o777, 0o700)
+        with open(key, "rb") as f:
+            self.assertIn(b"BEGIN ENCRYPTED PRIVATE KEY", f.read())
+        self.assertEqual(self.rw.cert_ident(cert)["serial"],
+                         self.rw.cert_ident(self.fx.a_cert)["serial"])
+        self.assert_key_matches(key, "new-key-pw", self.fx.a_cert)
+
+    def test_import_p12_legacy(self):
+        if not self.p12_legacy:
+            self.skipTest("OpenSSL legacy provider not available")
+        dest = os.path.join(self.fx.dir, "legacy-import")
+        key, cert = self.rw.import_p12(self.p12_legacy, dest, "export-pw", "pw-2")
+        self.assert_key_matches(key, "pw-2", self.fx.a_cert)
+        # The extracted key is AES-256 encrypted even from a legacy export
+        self.assertIn("aes-256-cbc", ossl("asn1parse", "-in", key).stdout.decode())
+
+    def test_import_p12_wrong_password(self):
+        dest = os.path.join(self.fx.dir, "wrong-import")
+        with self.assertRaises(self.rw.RewrapError) as cm:
+            self.rw.import_p12(self.p12, dest, "not-the-password", "pw")
+        self.assertIn("wrong password?", str(cm.exception))
+        self.assertFalse(os.path.exists(dest))
 
 
 def free_port():

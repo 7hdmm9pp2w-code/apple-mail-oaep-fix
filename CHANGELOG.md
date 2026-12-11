@@ -6,6 +6,23 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
+### Added
+
+- `--init`: interactive setup assistant. It asks for the IMAP account and
+  the S/MIME identities and imports `.p12`/`.pfx` exports from Keychain
+  Access, including legacy exports. The extracted key is always stored
+  AES-256 encrypted with a new passphrase. The assistant writes the
+  configuration file (mode 0600), lets `/usr/bin/security` store the IMAP
+  app password and key passphrases in the keychain, and runs the self-test.
+  Passwords are passed to OpenSSL through a pipe, never on the command line.
+
+### Changed
+
+- README (English and German): `--init` is now the recommended setup; the
+  manual steps remain as an alternative.
+
 ## [0.1.0] - 2026-12-11
 
 First public release.
@@ -32,5 +49,6 @@ First public release.
 - `pyproject.toml` for installation with pipx (`smime-rewrap` command).
 - Test suite (offline and IMAP against Dovecot) and CI on Ubuntu and macOS.
 
-[Unreleased]: https://github.com/7hdmm9pp2w-code/apple-mail-oaep-fix/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/7hdmm9pp2w-code/apple-mail-oaep-fix/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/7hdmm9pp2w-code/apple-mail-oaep-fix/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/7hdmm9pp2w-code/apple-mail-oaep-fix/releases/tag/v0.1.0

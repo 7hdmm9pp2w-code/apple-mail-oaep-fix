@@ -152,74 +152,52 @@ oder nur die einzelne Datei laden und mit `python3 smime_rewrap.py …`
 aufrufen:
 
 ```bash
-mkdir -p ~/bin && curl -fsSL -o ~/bin/smime_rewrap.py https://raw.githubusercontent.com/7hdmm9pp2w-code/apple-mail-oaep-fix/v0.1.0/smime_rewrap.py
+mkdir -p ~/bin && curl -fsSL -o ~/bin/smime_rewrap.py https://raw.githubusercontent.com/7hdmm9pp2w-code/apple-mail-oaep-fix/v0.2.0/smime_rewrap.py
 ```
 
 Die Beispiele unten verwenden `smime-rewrap`; mit der Einzeldatei steht dort
 stattdessen `python3 ~/bin/smime_rewrap.py`.
 
-### 2. Schlüssel und Zertifikat als PEM exportieren
+### 2. S/MIME-Identität exportieren
 
-Öffnen Sie in der *Schlüsselbundverwaltung* den Bereich *Meine Zertifikate*.
-Wählen Sie Ihre S/MIME-Identität aus (das Zertifikat mit seinem privaten
-Schlüssel) und exportieren Sie sie als `.p12`-Datei. Dann:
+Öffnen Sie in der *Schlüsselbundverwaltung* den Bereich *Meine
+Zertifikate* und wählen Sie Ihre S/MIME-Identität aus, also das Zertifikat
+mit seinem privaten Schlüssel. Wählen Sie *Ablage › Objekte exportieren…*,
+dann das Format *Privater Informationsaustausch (.p12)*, und vergeben Sie
+ein Export-Passwort. Erhalten Sie noch Mails, die an eine ältere Identität
+verschlüsselt sind (etwa mit abgelaufenem Zertifikat), exportieren Sie
+diese ebenfalls, jede in eine eigene `.p12`-Datei.
 
-```bash
-mkdir -p ~/.config/smime-rewrap/keys/current
-chmod -R go= ~/.config/smime-rewrap
-cd ~/.config/smime-rewrap/keys/current
-OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
-"$OPENSSL" pkcs12 -in ~/Desktop/identity.p12 -clcerts -nokeys -out cert.pem
-"$OPENSSL" pkcs12 -in ~/Desktop/identity.p12 -nocerts -out privatekey.pem
-chmod 600 privatekey.pem
-rm ~/Desktop/identity.p12
-```
+Halten Sie das App-Passwort Ihres Mailkontos bereit. Legen Sie es in den
+Einstellungen Ihres Anbieters mit IMAP-Zugriff an.
 
-Der zweite `pkcs12`-Befehl fragt nach einer neuen Passphrase für
-`privatekey.pem`. Merken Sie sie sich; sie kommt in Schritt 4 in den
-Schlüsselbund. Meldet OpenSSL einen nicht unterstützten Algorithmus,
-ergänzen Sie bei beiden `pkcs12`-Befehlen `-legacy`.
-
-Ältere Identitäten (etwa mit abgelaufenem Zertifikat) behalten Sie als
-weitere `[identity:…]`-Abschnitte, solange noch Mails an sie verschlüsselt
-eintreffen.
-
-### 3. Konfiguration anlegen
+### 3. Einrichtungsassistent starten
 
 ```bash
-curl -fsSL -o ~/.config/smime-rewrap/config.ini https://raw.githubusercontent.com/7hdmm9pp2w-code/apple-mail-oaep-fix/v0.1.0/examples/config.example.ini
-open -e ~/.config/smime-rewrap/config.ini
+smime-rewrap --init
 ```
 
-Setzen Sie mindestens `[imap] host`, `user` und `folders` sowie die Pfade in
-`[identity:current]`. Siehe [Konfiguration](#konfiguration).
+Der Assistent fragt nach IMAP-Server, Login-Name und Ordnern. Für jede
+Identität fragt er nach der `.p12`-Datei oder nach vorhandenem PEM-Schlüssel
+und Zertifikat. Danach:
 
-**Schreiben Sie niemals Passwörter oder Passphrasen in die
-Konfigurationsdatei.**
+- entpackt er Schlüssel und Zertifikat aus der `.p12` nach
+  `~/.config/smime-rewrap/keys/<name>/`. Der Schlüssel wird dort mit einer
+  neuen, von Ihnen gewählten Passphrase AES-256-verschlüsselt abgelegt.
+  Export-Passwort und neue Passphrase gehen per Pipe an OpenSSL, nie über
+  die Befehlszeile oder auf die Festplatte.
+- schreibt er `~/.config/smime-rewrap/config.ini` (Rechte 0600).
+- lässt er das macOS-Werkzeug `security` das IMAP-App-Passwort und die
+  Passphrasen im Schlüsselbund speichern. Sie tippen sie direkt in
+  `security` ein, die neue Passphrase also dort noch einmal.
+- führt er den Selbsttest aus.
 
-### 4. Geheimnisse im Schlüsselbund ablegen
+Anschließend können Sie die exportierten `.p12`-Dateien löschen; Ihre
+Identitäten bleiben im Schlüsselbund. Wer lieber alles von Hand einrichtet,
+findet die Schritte unter
+[Manuelle Einrichtung](#manuelle-einrichtung-ohne---init).
 
-Legen Sie in den Einstellungen Ihres Mailanbieters ein App-Passwort mit
-IMAP-Zugriff an. Speichern Sie es im Schlüsselbund. Der Account (`-a`) muss
-genau dem `[imap] user` aus der Konfiguration entsprechen:
-
-```bash
-security add-generic-password -U -a 'you@example.com' -s smime-rewrap-imap -T /usr/bin/security -w
-```
-
-Hat Ihr privater Schlüssel eine Passphrase, speichern Sie sie unter dem
-`keychain_account` der Identität:
-
-```bash
-security add-generic-password -U -a smime-current -s smime-rewrap-key -T /usr/bin/security -w
-```
-
-Durch `-w` am Ende fragt `security` das Geheimnis ab, es landet also nicht
-in der Shell-Historie. `-T /usr/bin/security` erlaubt dem Befehl
-`security`, den Eintrag ohne Rückfrage zu lesen. Das braucht der
-Hintergrunddienst.
-
-### 5. Prüfen, ausprobieren, ausführen, installieren
+### 4. Prüfen, ausprobieren, ausführen, installieren
 
 ```bash
 smime-rewrap --selftest
@@ -227,8 +205,9 @@ smime-rewrap --selftest
 
 Das prüft OpenSSL, jede Identität (Schlüssel lesbar, Schlüssel passt zum
 Zertifikat, Ablaufdatum), die IMAP-Anmeldung, die Ordner und ob der Server
-eigene Keywords erlaubt. Beheben Sie zuerst jede `FAIL`-Zeile (siehe
-[Fehlersuche](#fehlersuche-und-faq)).
+eigene Keywords erlaubt. `--init` hat ihn bereits einmal ausgeführt;
+wiederholen Sie ihn nach jeder Änderung. Beheben Sie zuerst jede
+`FAIL`-Zeile (siehe [Fehlersuche](#fehlersuche-und-faq)).
 
 ```bash
 smime-rewrap --dry-run
@@ -260,6 +239,71 @@ Eine einzelne gespeicherte Mail offline umverpacken, ohne IMAP:
 smime-rewrap --file message.eml -o message-rewrapped.eml
 ```
 
+### Manuelle Einrichtung (ohne `--init`)
+
+Statt Schritt 3 können Sie alles auch von Hand erledigen.
+
+#### a) Schlüssel und Zertifikat als PEM exportieren
+
+Öffnen Sie in der *Schlüsselbundverwaltung* den Bereich *Meine Zertifikate*.
+Wählen Sie Ihre S/MIME-Identität aus (das Zertifikat mit seinem privaten
+Schlüssel) und exportieren Sie sie als `.p12`-Datei. Dann:
+
+```bash
+mkdir -p ~/.config/smime-rewrap/keys/current
+chmod -R go= ~/.config/smime-rewrap
+cd ~/.config/smime-rewrap/keys/current
+OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
+"$OPENSSL" pkcs12 -in ~/Desktop/identity.p12 -clcerts -nokeys -out cert.pem
+"$OPENSSL" pkcs12 -in ~/Desktop/identity.p12 -nocerts -out privatekey.pem
+chmod 600 privatekey.pem
+rm ~/Desktop/identity.p12
+```
+
+Der zweite `pkcs12`-Befehl fragt nach einer neuen Passphrase für
+`privatekey.pem`. Merken Sie sie sich; sie kommt in Schritt c) in den
+Schlüsselbund. Meldet OpenSSL einen nicht unterstützten Algorithmus,
+ergänzen Sie bei beiden `pkcs12`-Befehlen `-legacy`.
+
+Ältere Identitäten (etwa mit abgelaufenem Zertifikat) behalten Sie als
+weitere `[identity:…]`-Abschnitte, solange noch Mails an sie verschlüsselt
+eintreffen.
+
+#### b) Konfiguration anlegen
+
+```bash
+curl -fsSL -o ~/.config/smime-rewrap/config.ini https://raw.githubusercontent.com/7hdmm9pp2w-code/apple-mail-oaep-fix/v0.2.0/examples/config.example.ini
+open -e ~/.config/smime-rewrap/config.ini
+```
+
+Setzen Sie mindestens `[imap] host`, `user` und `folders` sowie die Pfade in
+`[identity:current]`. Siehe [Konfiguration](#konfiguration).
+
+**Schreiben Sie niemals Passwörter oder Passphrasen in die
+Konfigurationsdatei.**
+
+#### c) Geheimnisse im Schlüsselbund ablegen
+
+Legen Sie in den Einstellungen Ihres Mailanbieters ein App-Passwort mit
+IMAP-Zugriff an. Speichern Sie es im Schlüsselbund. Der Account (`-a`) muss
+genau dem `[imap] user` aus der Konfiguration entsprechen:
+
+```bash
+security add-generic-password -U -a 'you@example.com' -s smime-rewrap-imap -T /usr/bin/security -w
+```
+
+Hat Ihr privater Schlüssel eine Passphrase, speichern Sie sie unter dem
+`keychain_account` der Identität:
+
+```bash
+security add-generic-password -U -a smime-current -s smime-rewrap-key -T /usr/bin/security -w
+```
+
+Durch `-w` am Ende fragt `security` das Geheimnis ab, es landet also nicht
+in der Shell-Historie. `-T /usr/bin/security` erlaubt dem Befehl
+`security`, den Eintrag ohne Rückfrage zu lesen. Das braucht der
+Hintergrunddienst.
+
 ## Deinstallation
 
 ```bash
@@ -289,7 +333,8 @@ Original aus dem Archivordner zurück und löschen die Kopie.
 ## Konfiguration
 
 Die Konfiguration ist eine INI-Datei, standardmäßig
-`~/.config/smime-rewrap/config.ini`. Eine andere Datei wählen Sie mit
+`~/.config/smime-rewrap/config.ini`, geschrieben von `smime-rewrap --init`
+oder von Hand. Eine andere Datei wählen Sie mit
 `--config DATEI` oder der Umgebungsvariable `SMIME_REWRAP_CONFIG`. Relative
 Pfade gelten relativ zum Verzeichnis der Konfigurationsdatei. Ein
 kommentiertes Beispiel liegt in
@@ -388,7 +433,8 @@ security find-generic-password -s smime-rewrap-imap -a 'you@example.com'
 #### `private key not readable: no keychain item for service …, account …`
 
 Der Schlüssel hat eine Passphrase, aber dafür gibt es keinen
-Schlüsselbund-Eintrag. Legen Sie ihn wie in Installationsschritt 4 an.
+Schlüsselbund-Eintrag. Legen Sie ihn mit dem `security`-Befehl aus der manuellen
+Einrichtung an (Schritt c).
 
 #### `private key not readable: key has a passphrase, but keychain_account is not set`
 

@@ -17,9 +17,10 @@ stays encrypted on the server.
 Requirements: Python 3.9+ (standard library only) and OpenSSL 3
 (brew install openssl@3; the LibreSSL shipped with macOS cannot do OAEP).
 
-Configuration: ~/.config/smime-rewrap/config.ini (see
-examples/config.example.ini). Passwords and passphrases live in the macOS
-keychain, never in the configuration file.
+Configuration: ~/.config/smime-rewrap/config.ini, created by
+`smime-rewrap --init` (or by hand, see examples/config.example.ini).
+Passwords and passphrases live in the macOS keychain, never in the
+configuration file.
 
 IMAP keywords used for bookkeeping (invisible in Apple Mail):
   $SmimeChecked    checked, nothing (more) to do
@@ -37,6 +38,7 @@ import datetime
 import email
 import email.policy
 import fcntl
+import getpass
 import imaplib
 import json
 import logging
@@ -49,7 +51,7 @@ import subprocess
 import sys
 import tempfile
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 DEFAULT_LAUNCHD_LABEL = "io.github.7hdmm9pp2w-code.smime-rewrap"
 CONFIG_ENV = "SMIME_REWRAP_CONFIG"
@@ -949,6 +951,333 @@ def uninstall() -> None:
 
 
 # ----------------------------------------------------------------------------
+#  Setup assistant (--init)
+# ----------------------------------------------------------------------------
+NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+HOST_RE = re.compile(r"^[A-Za-z0-9.-]+$")
+
+
+def tilde(path: str) -> str:
+    home = os.path.expanduser("~")
+    if path == home or path.startswith(home + os.sep):
+        return "~" + path[len(home):]
+    return path
+
+
+def clean_path(value: str) -> str:
+    """Path as typed or dropped into Terminal (quotes, escaped spaces, ~)."""
+    s = value.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in "'\"":
+        s = s[1:-1]
+    else:
+        s = re.sub(r"\\(.)", r"\1", s)
+    return os.path.abspath(os.path.expanduser(s))
+
+
+def ask(prompt: str, default: str = "", check=None) -> str:
+    """Ask for a required value; check(value) returns an error text or None."""
+    while True:
+        suffix = " [%s]" % default if default else ""
+        value = input("  %s%s: " % (prompt, suffix)).strip() or default
+        if not value:
+            print("    Please enter a value.")
+            continue
+        error = check(value) if check else None
+        if error:
+            print("    " + error)
+            continue
+        return value
+
+
+def ask_yes(prompt: str, default: bool) -> bool:
+    while True:
+        answer = input("  %s [%s]: " % (prompt, "Y/n" if default else "y/N"))
+        answer = answer.strip().lower()
+        if not answer:
+            return default
+        if answer in ("y", "yes"):
+            return True
+        if answer in ("n", "no"):
+            return False
+        print("    Please answer y or n.")
+
+
+def ask_secret(prompt: str, confirm: bool = False) -> str:
+    while True:
+        value = getpass.getpass("  %s: " % prompt)
+        if not value:
+            print("    Please enter a value.")
+            continue
+        if confirm and getpass.getpass("  Repeat: ") != value:
+            print("    The entries do not match.")
+            continue
+        return value
+
+
+def _no_ini_specials(value: str):
+    if "#" in value or ";" in value:
+        return "Please avoid '#' and ';' here."
+    return None
+
+
+def write_file(path: str, data: bytes, mode: int) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.chmod(path, mode)
+
+
+def import_p12(p12: str, dest: str, import_password: str,
+               key_passphrase: str):
+    """Extract certificate and private key from a .p12/.pfx file into dest.
+
+    The key is written AES-256 encrypted with key_passphrase. Passwords are
+    passed to OpenSSL through stdin, never on the command line. Returns
+    (key_path, cert_path).
+    """
+    stdin = ("%s\n%s\n" % (import_password, key_passphrase)).encode()
+    with tempfile.TemporaryDirectory(prefix="smime-rewrap-") as tmp:
+        os.chmod(tmp, 0o700)
+        out = os.path.join(tmp, "identity.pem")
+        args = ["-in", p12, "-clcerts", "-aes256", "-passin", "stdin",
+                "-passout", "stdin", "-out", out]
+        r = run_openssl(["pkcs12"] + args, stdin=stdin)
+        if r.returncode != 0:
+            # Exports from Keychain Access often use legacy algorithms
+            legacy = run_openssl(["pkcs12", "-legacy"] + args, stdin=stdin)
+            if legacy.returncode == 0:
+                r = legacy
+        if r.returncode != 0:
+            lines = r.stderr.decode("utf-8", "replace").strip().splitlines()
+            raise RewrapError("OpenSSL cannot read %s (wrong password?)%s" % (
+                tilde(p12), ": " + lines[0] if lines else ""))
+        with open(out, "rb") as f:
+            data = f.read()
+    cert = re.search(rb"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----",
+                     data, re.DOTALL)
+    key = re.search(rb"-----BEGIN ENCRYPTED PRIVATE KEY-----.+?"
+                    rb"-----END ENCRYPTED PRIVATE KEY-----", data, re.DOTALL)
+    if not cert or not key:
+        raise RewrapError("%s contains no certificate with private key"
+                          % tilde(p12))
+    os.makedirs(dest, mode=0o700, exist_ok=True)
+    key_path = os.path.join(dest, "privatekey.pem")
+    cert_path = os.path.join(dest, "cert.pem")
+    write_file(key_path, key.group(0) + b"\n", 0o600)
+    write_file(cert_path, cert.group(0) + b"\n", 0o644)
+    return key_path, cert_path
+
+
+def keychain_store(service: str, account: str, what: str) -> None:
+    """Let /usr/bin/security prompt for a secret and store it."""
+    if os.environ.get(TEST_SECRETS_ENV):
+        print("    Test mode: keychain not changed (%s)." % what)
+        return
+    if sys.platform != "darwin":
+        print("    The keychain is only available on macOS; please store "
+              "%s yourself." % what)
+        return
+    exists = subprocess.run(["/usr/bin/security", "find-generic-password",
+                             "-a", account, "-s", service],
+                            capture_output=True).returncode == 0
+    if exists and not ask_yes("%s is already in the keychain. Replace it?"
+                              % (what[0].upper() + what[1:]), False):
+        return
+    if not exists and not ask_yes("Store %s in the keychain now?" % what,
+                                  True):
+        print("    Skipped. Later: security add-generic-password -U -a '%s' "
+              "-s %s -T /usr/bin/security -w" % (account, service))
+        return
+    print("    The macOS tool `security` now asks for %s:" % what)
+    r = subprocess.run(["/usr/bin/security", "add-generic-password", "-U",
+                        "-a", account, "-s", service,
+                        "-T", "/usr/bin/security", "-w"])
+    print("    Stored." if r.returncode == 0 else
+          "    Not stored (security exit code %d)." % r.returncode)
+
+
+def build_config(host: str, port: int, user: str, folders: list,
+                 archive: str, rewrap: str, identities: list) -> str:
+    lines = [
+        "# smime-rewrap configuration, created by smime-rewrap --init.",
+        "# All options: examples/config.example.ini in the repository.",
+        "# Never put passwords or passphrases in this file; they belong in",
+        "# the macOS keychain.",
+        "",
+        "[imap]",
+        "host = " + host,
+        "port = %d" % port,
+        "ssl = " + ("no" if port == 143 else "yes"),
+        "user = " + user,
+        "folders = " + ", ".join(folders),
+        "archive_folder = " + archive,
+        "",
+        "[general]",
+        "rewrap_identity = " + rewrap,
+    ]
+    for name, key, cert, account in identities:
+        lines += ["", "[identity:%s]" % name, "key = " + tilde(key),
+                  "cert = " + tilde(cert)]
+        if account:
+            lines.append("keychain_account = " + account)
+    return "\n".join(lines) + "\n"
+
+
+def _ask_identity(number: int, taken: list, keys_dir: str):
+    """Ask for one identity; returns (name, key, cert, account) or None."""
+    print("\nS/MIME identity %d" % number)
+    default = {1: "current", 2: "previous"}.get(number, "")
+    name = ask("Name", default, check=lambda v: (
+        "Letters, digits, '.', '_' and '-' only." if not NAME_RE.match(v)
+        else "This name is already used." if v in taken else None))
+    src = clean_path(ask(
+        "Private key: a .p12/.pfx export or a PEM key file",
+        check=lambda v: None if os.path.isfile(clean_path(v))
+        else "File not found."))
+    if src.lower().endswith((".p12", ".pfx")):
+        dest = os.path.join(keys_dir, name)
+        if os.path.exists(os.path.join(dest, "privatekey.pem")) and \
+                not ask_yes("%s already contains a key. Replace it?"
+                            % tilde(dest), False):
+            return None
+        print("    Key and certificate will be extracted into %s."
+              % tilde(dest))
+        print("    The key is stored there AES-256 encrypted with a new "
+              "passphrase.")
+        print("    Remember it: it goes into the keychain at the end.")
+        while True:
+            import_password = ask_secret("Export password of the .p12 file")
+            key_passphrase = ask_secret("New passphrase for the key",
+                                        confirm=True)
+            try:
+                key, cert = import_p12(src, dest, import_password,
+                                       key_passphrase)
+                break
+            except RewrapError as e:
+                print("    " + str(e))
+                if not ask_yes("Try again?", True):
+                    return None
+        print("    Extracted.")
+    else:
+        key = src
+        guess = os.path.join(os.path.dirname(src), "cert.pem")
+        cert = clean_path(ask(
+            "Certificate (PEM file)",
+            tilde(guess) if os.path.isfile(guess) else "",
+            check=lambda v: None if os.path.isfile(clean_path(v))
+            else "File not found."))
+    try:
+        Identity(name, key, cert, "")
+    except RewrapError as e:
+        print("    " + str(e))
+        return None
+    account = ""
+    if key_is_encrypted(key):
+        account = ask("Keychain account for the key passphrase",
+                      "smime-" + name,
+                      check=lambda v: "No spaces, please." if " " in v
+                      else None)
+    else:
+        print("    This key has no passphrase; keep the file private "
+              "(chmod 600).")
+    return name, key, cert, account
+
+
+def _init(path: str) -> int:
+    if os.path.exists(path) and not ask_yes(
+            "%s already exists. Overwrite it?" % tilde(path), False):
+        print("Nothing changed.")
+        return 1
+
+    print("OpenSSL")
+    try:
+        print("  OK    " + find_openssl())
+    except RewrapError as e:
+        print("  FAIL  " + str(e))
+        return 1
+
+    print("\nIMAP account")
+    host = ask("IMAP server (e.g. imap.example.com)", check=lambda v: (
+        None if HOST_RE.match(v) else
+        "The host name only, without imap:// or a port."))
+    port = int(ask("Port", "993", check=lambda v: (
+        None if v.isdigit() and 0 < int(v) < 65536 else
+        "Please enter a port number.")))
+    if port == 143:
+        print("    Port 143 means unencrypted IMAP here (no STARTTLS); only "
+              "use it for a server on this computer.")
+    user = ask("Login name (usually your primary address, not an alias)",
+               check=lambda v: "No spaces, please." if " " in v
+               else _no_ini_specials(v))
+    folders = _list(ask("Folders to search, comma-separated", "INBOX",
+                        check=_no_ini_specials))
+    archive = ask("Folder for the originals", "SMIME-Originals",
+                  check=_no_ini_specials)
+
+    keys_dir = os.path.join(os.path.dirname(path), "keys")
+    identities = []
+    while True:
+        ident = _ask_identity(len(identities) + 1,
+                              [i[0] for i in identities], keys_dir)
+        if ident:
+            identities.append(ident)
+        elif not identities:
+            print("    At least one identity is needed.")
+            continue
+        if not ask_yes("Add another identity (e.g. an older certificate you "
+                       "still receive mail for)?", False):
+            break
+    names = [i[0] for i in identities]
+    rewrap = names[0]
+    if len(names) > 1:
+        rewrap = ask("Identity that copies are re-encrypted to (your current "
+                     "one)", names[0], check=lambda v: None if v in names
+                     else "One of: " + ", ".join(names))
+
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    write_file(path, build_config(host, port, user, folders, archive, rewrap,
+                                  identities).encode("utf-8"), 0o600)
+    load_config(path)
+    print("\nWritten: " + tilde(path))
+
+    print("\nKeychain")
+    keychain_store(CONFIG["imap_keychain_service"], user,
+                   "the IMAP app password")
+    for name, _, _, account in identities:
+        if account:
+            keychain_store(CONFIG["key_keychain_service"], account,
+                           "the passphrase of key '%s'" % name)
+
+    print()
+    if ask_yes("Run the self-test now?", True):
+        print()
+        if not selftest():
+            print("\nPlease fix the FAIL lines above (README, section "
+                  "'Troubleshooting') and run --selftest again.")
+    option = "" if path == os.path.abspath(default_config_path()) else \
+        " --config '%s'" % path
+    print("\nNext steps:")
+    for mode in ("--selftest", "--dry-run", "--run", "--install"):
+        print("  smime-rewrap%s %s" % (option, mode))
+    return 0
+
+
+def init_wizard(path: str) -> int:
+    path = os.path.abspath(os.path.expanduser(path))
+    print("smime-rewrap setup\n")
+    print("This assistant writes %s." % tilde(path))
+    print("Passwords and passphrases never go into that file or onto the")
+    print("command line: .p12 passwords are passed to OpenSSL through a pipe,")
+    print("and secrets for the keychain are typed into the macOS tool")
+    print("`security` directly.\n")
+    try:
+        return _init(path)
+    except (EOFError, KeyboardInterrupt):
+        print("\nAborted.")
+        return 1
+
+
+# ----------------------------------------------------------------------------
 #  Entry point
 # ----------------------------------------------------------------------------
 def setup_logging(interactive: bool) -> None:
@@ -967,6 +1296,7 @@ def setup_logging(interactive: bool) -> None:
 
 EPILOG = """\
 typical first use:
+  smime-rewrap --init
   smime-rewrap --selftest
   smime-rewrap --dry-run
   smime-rewrap --dry-run --days 365 --folder INBOX --folder Archive
@@ -983,6 +1313,9 @@ def main(argv=None) -> int:
         description=__doc__.strip().split("\n")[0],
         epilog=EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--init", action="store_true",
+                   help="interactive setup: write the configuration and "
+                        "store secrets in the keychain")
     g.add_argument("--run", action="store_true",
                    help="process the mailbox once")
     g.add_argument("--dry-run", action="store_true",
@@ -1012,6 +1345,8 @@ def main(argv=None) -> int:
                     version="%(prog)s " + __version__)
     a = ap.parse_args(argv)
 
+    if a.init:
+        return init_wizard(a.config)
     try:
         load_config(a.config, must_exist=not a.uninstall)
     except RewrapError as e:
