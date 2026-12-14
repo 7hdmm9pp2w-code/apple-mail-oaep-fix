@@ -81,6 +81,45 @@ def outer_message(der, subject, mid, disp=True):
     return hdr.encode() + base64.encodebytes(der).replace(b"\n", b"\r\n")
 
 
+DISCLAIMER = (b"This message and any attachment are confidential. (Example "
+              b"disclaimer for the tests.)\r\n")
+PDF_PART = (b'Content-Type: application/pdf; name="note.pdf"\r\n'
+            b"Content-Transfer-Encoding: base64\r\n"
+            b'Content-Disposition: attachment; filename="note.pdf"\r\n\r\n'
+            b"JVBERi0xLjQKJcfsj6IK\r\n")
+
+
+def wrap_message(inner, mid=None, sender=None, html=False, extra=None, b64=False):
+    """A disclaimer wrapper as some mail servers build it around an encrypted
+    message: same headers, disclaimer text, original as message/rfc822."""
+    msg = email.message_from_bytes(inner)
+    head = ("Received: from relay.example.org by mx.example.net;\r\n"
+            "\tFri, 11 Dec 2026 13:40:00 +0100\r\n"
+            "From: %s\r\nTo: %s\r\nSubject: %s\r\nDate: %s\r\nMessage-ID: %s\r\n"
+            "MIME-Version: 1.0\r\n"
+            "Content-Type: multipart/mixed;\r\n\tboundary=\"_WRAP_b1_\"\r\n\r\n" % (
+                sender or msg["From"], msg["To"], msg["Subject"], msg["Date"],
+                mid or msg["Message-ID"])).encode()
+    if html:
+        text = (b'--_WRAP_b1_\r\nContent-Type: multipart/alternative;\r\n'
+                b'\tboundary="_ALT_b2_"\r\n\r\n'
+                b'--_ALT_b2_\r\nContent-Type: text/plain; charset="us-ascii"\r\n\r\n'
+                + DISCLAIMER +
+                b'\r\n--_ALT_b2_\r\nContent-Type: text/html; charset="us-ascii"\r\n\r\n'
+                b"<p>" + DISCLAIMER.strip() + b"</p>\r\n\r\n--_ALT_b2_--\r\n\r\n")
+    else:
+        text = (b'--_WRAP_b1_\r\nContent-Type: text/plain; charset="us-ascii"\r\n\r\n'
+                + DISCLAIMER + b"\r\n")
+    if extra:
+        text += b"--_WRAP_b1_\r\n" + extra + b"\r\n"
+    if b64:
+        part = (b"Content-Type: message/rfc822\r\nContent-Transfer-Encoding: base64"
+                b"\r\n\r\n" + base64.encodebytes(inner).replace(b"\n", b"\r\n"))
+    else:
+        part = b"Content-Type: message/rfc822\r\n\r\n" + inner
+    return head + text + b"--_WRAP_b1_\r\n" + part + b"\r\n--_WRAP_b1_--\r\n"
+
+
 def header_block(raw):
     return raw.split(b"\r\n\r\n", 1)[0]
 
@@ -110,6 +149,7 @@ class Fixture:
             os.makedirs(p)
         self.log_file = d + "/rewrap.log"
         self.lock_file = d + "/rewrap.lock"
+        self.state_file = d + "/rewrap.state.json"
         self.ca_key, self.ca = self.pki + "/ca.key", self.pki + "/ca.pem"
         ossl("req", "-x509", "-newkey", "rsa:2048", "-nodes",
              "-keyout", self.ca_key, "-out", self.ca, "-days", "30",
@@ -160,6 +200,26 @@ class Fixture:
                                b"MIME-Version: 1.0\r\nContent-Type: application/pkcs7-mime;"
                                b" smime-type=enveloped-data\r\n"
                                b"Content-Transfer-Encoding: base64\r\n\r\nMIIBAAAA\r\n")
+        # Disclaimer wrappers around encrypted messages, and look-alikes that
+        # must stay untouched
+        self.inners = {}
+        for name, der, kw in [
+                ("wrapped_pkcs1", "pkcs1", {}),
+                ("wrapped_oaep", "oaep", {"html": True}),
+                ("wrapped_b64", "pkcs1", {"b64": True}),
+                ("wrapped_mixed", "mixed", {}),
+                ("wrapped_other", "other", {}),
+                ("wrapped_extra", "pkcs1", {"extra": PDF_PART}),
+                ("forwarded", "pkcs1", {"mid": "<MID-forwarded@example.net>"}),
+                ("wrong_sender", "pkcs1", {"sender": "Someone <x@example.com>"})]:
+            self.inners[name] = outer_message(self.ders[der], name, "MID-" + name)
+            self.emls[name] = wrap_message(self.inners[name], **kw)
+        self.emls["attachment"] = (
+            b"From: c@example.com\r\nTo: me@example.net\r\nSubject: with PDF\r\n"
+            b"Message-ID: <attachment@x>\r\nMIME-Version: 1.0\r\n"
+            b'Content-Type: multipart/mixed; boundary="ATT"\r\n\r\n'
+            b"--ATT\r\nContent-Type: text/plain\r\n\r\nSee attachment.\r\n"
+            b"--ATT\r\n" + PDF_PART + b"\r\n--ATT--\r\n")
         for name, raw in self.emls.items():
             with open("%s/%s.eml" % (self.msgs, name), "wb") as f:
                 f.write(raw)
@@ -199,6 +259,7 @@ class Fixture:
                               "key_keychain_service": "test-keys",
                               "log_file": self.log_file,
                               "lock_file": self.lock_file,
+                              "state_file": self.state_file,
                               "notify": "no"}, **(general or {}))
         if launchd:
             cp["launchd"] = launchd
@@ -249,6 +310,25 @@ class Fixture:
         after = [h for h in header_names(raw_out) if h not in strip]
         tc.assertEqual(after[:len(before)], before)
         tc.assertIn(b"x-smime-rewrap", after)
+        tc.assertNotIn(b"\n", raw_out.replace(b"\r\n", b""),
+                       "bare LF instead of CRLF")
+
+    def verify_unwrapped(self, tc, raw_out, name):
+        """Checks for an unwrapped message: the embedded original with its
+        encrypted content unchanged and the marker header added."""
+        inner = self.inners[name]
+        msg = email.message_from_bytes(raw_out)
+        tc.assertEqual(msg.get_content_type(), "application/pkcs7-mime")
+        tc.assertEqual(msg.get_payload(decode=True),
+                       email.message_from_bytes(inner).get_payload(decode=True),
+                       "encrypted content changed")
+        strip = {b"content-type", b"content-transfer-encoding",
+                 b"content-disposition", b"content-description"}
+        before = [h for h in header_names(inner) if h not in strip]
+        after = [h for h in header_names(raw_out) if h not in strip]
+        tc.assertEqual(after[:len(before)], before)
+        tc.assertNotIn(b"Example disclaimer", raw_out)
+        tc.assertTrue(msg["X-Smime-Rewrap"].startswith("unwrapped (a); "))
         tc.assertNotIn(b"\n", raw_out.replace(b"\r\n", b""),
                        "bare LF instead of CRLF")
 
@@ -342,6 +422,69 @@ class OfflineTests(unittest.TestCase):
         self.assertIn("already rewrapped", r.stderr)
         self.assertFalse(os.path.exists(out))
 
+    def test_unwrap_disclaimer_wrapper(self):
+        for name in ("wrapped_pkcs1", "wrapped_b64"):
+            with self.subTest(name=name):
+                r, out = self.file_run(name)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("unwrapped, decrypted with a", r.stderr)
+                self.fx.verify_unwrapped(self, out, name)
+
+    def test_unwrap_and_rewrap(self):
+        # Wrapper with a multipart/alternative disclaimer around an OAEP message
+        r, out = self.file_run("wrapped_oaep")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("unwrapped and rewrapped", r.stderr)
+        self.fx.verify_rewrapped(self, out, self.fx.inners["wrapped_oaep"])
+        self.assertIn(b"X-Smime-Rewrap: unwrapped, rsaes-oaep -> rsa-pkcs1v15", out)
+        self.assertNotIn(b"Example disclaimer", out)
+
+    def test_unwrap_skip_cases(self):
+        for name, reason in [
+                ("wrapped_other", "not encrypted to any of my"),
+                ("wrapped_extra", "not an encrypted S/MIME"),   # PDF as well
+                ("forwarded", "not an encrypted S/MIME"),       # own Message-ID
+                ("wrong_sender", "not an encrypted S/MIME"),
+                ("attachment", "not an encrypted S/MIME")]:
+            with self.subTest(name=name):
+                r, out = self.file_run(name)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIsNone(out)
+                self.assertIn(reason, r.stderr)
+        r, out = self.file_run("wrapped_pkcs1",
+                               config=self.fx.config(general={"unwrap": "no"}))
+        self.assertIsNone(out)
+        self.assertIn("not an encrypted S/MIME", r.stderr)
+
+    def test_unwrapped_is_not_unwrapped_again(self):
+        _, out = self.file_run("wrapped_pkcs1")
+        path = os.path.join(self.fx.msgs, "unwrapped-again.eml")
+        with open(path, "wb") as f:
+            f.write(out)
+        r = self.fx.run("--file", path, "-o", path + ".out")
+        self.assertIn("already rewrapped", r.stderr)
+        self.assertFalse(os.path.exists(path + ".out"))
+
+    def test_unwrap_wrapper_parser(self):
+        rw = self.rw
+        rw.load_config(self.fx.config())
+        fields, body = rw.split_message(self.fx.emls["wrapped_pkcs1"])
+        inner_fields, inner_body = rw.unwrap_wrapper(fields, body)
+        want = rw.split_message(self.fx.inners["wrapped_pkcs1"])
+        self.assertEqual(inner_fields, want[0])
+        self.assertEqual(inner_body, want[1])
+        # LF line endings (as in mbox exports) work as well
+        lf = self.fx.emls["wrapped_pkcs1"].replace(b"\r\n", b"\n")
+        self.assertIsNotNone(rw.unwrap_wrapper(*rw.split_message(lf)))
+        # A part without headers counts as text/plain
+        noheader = self.fx.emls["wrapped_pkcs1"].replace(
+            b'--_WRAP_b1_\r\nContent-Type: text/plain; charset="us-ascii"\r\n',
+            b"--_WRAP_b1_\r\n")
+        self.assertIsNotNone(rw.unwrap_wrapper(*rw.split_message(noheader)))
+        # No closing delimiter: not a wrapper
+        cut = self.fx.emls["wrapped_pkcs1"].replace(b"--_WRAP_b1_--", b"")
+        self.assertIsNone(rw.unwrap_wrapper(*rw.split_message(cut)))
+
     def test_wrong_passphrase_fails_cleanly(self):
         r, out = self.file_run("oaep_b_only", secrets={"test-keys|id-b": "wrong"})
         self.assertEqual(r.returncode, 1)
@@ -420,9 +563,11 @@ keychain_service = svc-imap
 rewrap_identity = new
 key_keychain_service = svc-key
 legacy_rewrap_headers = X-Old-Marker
+unwrap = no
 openssl = /opt/example/bin/openssl
 log_file = ~/rw.log
 lock_file = run/rw.lock
+state_file = run/rw.state.json
 notify = no
 
 [launchd]
@@ -454,6 +599,8 @@ cert = /abs/new.pem
         self.assertEqual(c["openssl"], "/opt/example/bin/openssl")
         self.assertEqual(c["log_file"], os.path.expanduser("~/rw.log"))
         self.assertEqual(c["lock_file"], os.path.join(base, "run", "rw.lock"))
+        self.assertEqual(c["state_file"], os.path.join(base, "run", "rw.state.json"))
+        self.assertIs(c["unwrap"], False)
         self.assertIs(c["notify"], False)
         self.assertEqual(c["launchd_label"], "org.example.rewrap")
         self.assertEqual(c["interval_seconds"], 600)
@@ -478,8 +625,36 @@ cert = /abs/new.pem
                          "io.github.7hdmm9pp2w-code.smime-rewrap")
         self.assertEqual(c["interval_seconds"], 300)
         self.assertIs(c["notify"], True)
+        self.assertIs(c["unwrap"], True)
         self.assertEqual(c["log_file"], os.path.expanduser(
             "~/Library/Logs/smime-rewrap.log"))
+        self.assertEqual(c["state_file"], os.path.expanduser(
+            "~/Library/Caches/smime-rewrap.state.json"))
+
+    def test_parse_wrap_fetch(self):
+        data = [
+            # wrapper: text + embedded message with an S/MIME part
+            b'1 (UID 11 BODYSTRUCTURE (("TEXT" "PLAIN" ("CHARSET" "us-ascii") NIL '
+            b'NIL "7BIT" 12 1 NIL NIL NIL NIL)("MESSAGE" "RFC822" NIL NIL NIL "7BIT" '
+            b'900 ("date" "subj" NIL NIL NIL NIL NIL NIL NIL "<m@x>") ("APPLICATION" '
+            b'"PKCS7-MIME" ("smime-type" "enveloped-data") NIL NIL "BASE64" 600 NIL '
+            b'NIL NIL NIL) 12 NIL NIL NIL NIL) "MIXED" ("BOUNDARY" "b") NIL NIL NIL))',
+            # ordinary attachment, file name as a literal
+            (b'2 (UID 12 BODYSTRUCTURE (("TEXT" "PLAIN" NIL NIL NIL "7BIT" 5 1 NIL '
+             b'NIL NIL NIL)("APPLICATION" "PDF" ("NAME" {5}', b"a.pdf"),
+            b') NIL NIL "BASE64" 100 NIL NIL NIL NIL) "MIXED" ("BOUNDARY" "c") '
+            b'NIL NIL NIL))',
+            # lower case, with a literal that looks like a UID
+            (b'3 (UID 13 BODYSTRUCTURE (("text" "plain" NIL NIL NIL "7bit" 5 1 NIL '
+             b'NIL NIL NIL)("message" "rfc822" NIL NIL NIL "7bit" 900 ("date" {6}',
+             b"UID 99"),
+            b' NIL NIL NIL NIL NIL NIL NIL NIL) ("application" "x-pkcs7-mime" NIL '
+            b'NIL NIL "base64" 600 NIL NIL NIL NIL) 12 NIL NIL NIL NIL) "mixed" '
+            b'("boundary" "d") NIL NIL NIL))',
+            None,
+        ]
+        self.assertEqual(self.rw.parse_wrap_fetch(data), [b"11", b"13"])
+        self.assertEqual(self.rw.parse_wrap_fetch(None), [])
 
     def test_errors(self):
         cases = [
@@ -826,8 +1001,12 @@ userdb {{
         m.append("INBOX", None, '"%s 12:37:20 +0000"' % today, self.fx.emls["oaep"])
         m.append("INBOX", "(\\Seen \\Answered)", '"%s 11:33:35 +0000"' % today,
                  self.fx.emls["oaep_ber"])
-        for n in ("pkcs1", "other", "plain", "broken"):
+        for n in ("pkcs1", "other", "plain", "broken", "forwarded", "attachment"):
             m.append("INBOX", "(\\Seen)", '"%s 10:00:00 +0000"' % today, self.fx.emls[n])
+        m.append("INBOX", "(\\Seen $Label1)", '"%s 09:00:00 +0000"' % today,
+                 self.fx.emls["wrapped_pkcs1"])
+        m.append("INBOX", None, '"%s 08:00:00 +0000"' % today,
+                 self.fx.emls["wrapped_oaep"])
         m.create("Archive")
         m.append("Archive", "(\\Seen)", '"01-Mar-2025 09:00:00 +0000"',
                  self.fx.emls["oaep_ski"])
@@ -836,9 +1015,12 @@ userdb {{
 
         # A dry run changes nothing
         r = self.run_rw("--dry-run")
-        self.assertIn("dry run: 2 message(s) would be rewrapped", r.stderr)
+        self.assertIn("dry run: 4 message(s) would be changed", r.stderr)
+        self.assertIn("WOULD unwrap (a)", r.stderr)
+        self.assertIn("WOULD unwrap and rewrap", r.stderr)
         self.assertEqual({k: v["flags"] for k, v in self.state("INBOX").items()},
                          {k: v["flags"] for k, v in before.items()})
+        self.assertFalse(os.path.exists(self.fx.state_file))
 
         # Real run
         r = self.run_rw("--run")
@@ -853,18 +1035,35 @@ userdb {{
         self.assertEqual(inbox["MID-oaep_ber@example.org"]["flags"] - {
             "$SmimeRewrapped", "$SmimeChecked"}, {"\\Seen", "\\Answered"})
         self.assertNotIn("\\Seen", inbox["MID-oaep@example.org"]["flags"])
-        for mid in ("MID-pkcs1@example.org", "MID-other@example.org", "broken@x"):
+        for mid in ("MID-pkcs1@example.org", "MID-other@example.org", "broken@x",
+                    "MID-forwarded@example.net"):
             self.assertIn("$SmimeChecked", inbox[mid]["flags"])
         self.assertNotIn("$SmimeChecked", inbox["plain@x"]["flags"])
+        self.assertEqual(inbox["attachment@x"]["flags"], {"\\Seen"})
+        # Disclaimer wrappers: the embedded original replaces the wrapper,
+        # which goes to the archive folder
+        mid = "MID-wrapped_pkcs1@example.org"
+        self.fx.verify_unwrapped(self, inbox[mid]["raw"], "wrapped_pkcs1")
+        self.assertEqual(inbox[mid]["date"], before[mid]["date"])
+        self.assertEqual(inbox[mid]["flags"], {"\\Seen", "$Label1",
+                                               "$SmimeRewrapped", "$SmimeChecked"})
+        self.assertEqual(arch[mid]["raw"], before[mid]["raw"])
+        mid = "MID-wrapped_oaep@example.org"
+        self.fx.verify_rewrapped(self, inbox[mid]["raw"],
+                                 self.fx.inners["wrapped_oaep"])
+        self.assertEqual(arch[mid]["raw"], before[mid]["raw"])
+        with open(self.fx.state_file) as f:
+            st = json.load(f)
+        self.assertIn("me@127.0.0.1:%d/INBOX" % self.port, st)
 
         # Second run: idempotent
         self.run_rw("--run")
         self.assertEqual(set(self.state("INBOX")), set(inbox))
-        self.assertEqual(len(self.state("SMIME-Originals")), 2)
+        self.assertEqual(len(self.state("SMIME-Originals")), 4)
 
         # One-off look-back with --days/--folder finds the old message
         r = self.run_rw("--dry-run", "--days", "3650", "--folder", "Archive")
-        self.assertIn("dry run: 1 message(s) would be rewrapped", r.stderr)
+        self.assertIn("dry run: 1 message(s) would be changed", r.stderr)
 
         # Failure path: only the old identity, with a wrong passphrase
         m = self.imap()
@@ -890,10 +1089,36 @@ userdb {{
         self.assertIn("[INBOX] 1 message(s) will be retried", r.stderr)
         st = self.state("INBOX")["MID-oaep_b_only@example.org"]
         self.assertNotIn("$SmimeFailed", st["flags"])
+        with open(self.fx.state_file) as f:       # whole period once more
+            self.assertNotIn("me@127.0.0.1:%d/INBOX" % self.port, json.load(f))
         self.run_rw("--run")
         st = self.state("INBOX")["MID-oaep_b_only@example.org"]
         self.assertIn("$SmimeRewrapped", st["flags"])
-        self.assertEqual(len(self.state("SMIME-Originals")), 3)
+        self.assertEqual(len(self.state("SMIME-Originals")), 5)
+
+    def test_wrapper_failure_and_retry(self):
+        # A wrapper whose embedded message cannot be decrypted (here: wrong
+        # passphrase for identity b) gets $SmimeFailed. After --retry-failed
+        # it is found again although the state file says its UID has
+        # already been looked at.
+        m = self.imap()
+        m.create("Wrapped")
+        m.append("Wrapped", None, None, self.fx.emls["wrapped_mixed"])
+        m.logout()
+        mid = "MID-wrapped_mixed@example.org"
+        wrong = {"test-keys|id-b": "wrong", "imap|me": "pw"}
+        r = self.run_rw("--run", "--folder", "Wrapped", secrets=wrong)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("$SmimeFailed", self.state("Wrapped")[mid]["flags"])
+        self.run_rw("--run", "--folder", "Wrapped")   # right passphrase
+        self.assertIn("$SmimeFailed", self.state("Wrapped")[mid]["flags"])
+        r = self.run_rw("--retry-failed", "--folder", "Wrapped")
+        self.assertIn("[Wrapped] 1 message(s) will be retried", r.stderr)
+        self.run_rw("--run", "--folder", "Wrapped")
+        st = self.state("Wrapped")[mid]
+        self.assertIn("$SmimeRewrapped", st["flags"])
+        self.assertIn(b"X-Smime-Rewrap: unwrapped (b); ", st["raw"])
+        self.assertIn(mid, self.state("SMIME-Originals"))
 
     def test_selftest_with_imap(self):
         r = self.run_rw("--selftest")

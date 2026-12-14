@@ -6,6 +6,34 @@ project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
+### Added
+
+- Disclaimer wrappers: some mail servers (for example Microsoft Exchange
+  disclaimer rules with the fallback action "Wrap") cannot add their
+  disclaimer to an encrypted message. They put it into a new, unencrypted
+  message with the disclaimer as text, and Apple Mail shows only the
+  disclaimer. smime-rewrap now replaces such a wrapper with the embedded
+  original. The encrypted content is not touched, or it is re-wrapped if it
+  uses OAEP only. The wrapper goes to the archive folder. A message counts
+  as a wrapper only if it contains nothing but disclaimer text and exactly
+  one S/MIME encrypted message to one of your certificates, with the same
+  sender and Message-ID inside and outside.
+- Candidates are found via the server's `BODYSTRUCTURE`, without
+  downloading messages. A small state file (`state_file`, default
+  `~/Library/Caches/smime-rewrap.state.json`) remembers per folder which
+  messages have been looked at.
+- Options `unwrap` (default `yes`) and `state_file` in `[general]`.
+
+### Changed
+
+- Log and dry-run messages say "unwrapped" or "unwrapped and rewrapped"
+  where that applies. The dry-run summary now reads "N message(s) would be
+  changed".
+- `--retry-failed` also makes the next run look at the whole look-back
+  period for disclaimer wrappers again.
+
 ## [0.2.0] - 2026-12-11
 
 ### Added
@@ -49,6 +77,7 @@ First public release.
 - `pyproject.toml` for installation with pipx (`smime-rewrap` command).
 - Test suite (offline and IMAP against Dovecot) and CI on Ubuntu and macOS.
 
-[Unreleased]: https://github.com/7hdmm9pp2w-code/apple-mail-oaep-fix/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/7hdmm9pp2w-code/apple-mail-oaep-fix/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/7hdmm9pp2w-code/apple-mail-oaep-fix/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/7hdmm9pp2w-code/apple-mail-oaep-fix/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/7hdmm9pp2w-code/apple-mail-oaep-fix/releases/tag/v0.1.0

@@ -11,6 +11,10 @@ verpackt sie direkt im IMAP-Postfach um. Danach sind sie auf jedem Mac,
 iPhone und iPad lesbar, der das Postfach nutzt. Die Mails bleiben auf dem
 Server verschlüsselt, und die Signatur des Absenders bleibt gültig.
 
+Außerdem packt es verschlüsselte Mails aus, die der Mailserver des
+Absenders zusammen mit seinem Disclaimer in eine neue Mail gesteckt hat und
+von denen Apple Mail deshalb nur den Disclaimer zeigt.
+
 Eine einzelne Python-Datei (nur Standardbibliothek) plus OpenSSL 3. macOS.
 
 ## Einfach erklärt
@@ -33,6 +37,15 @@ Schlüssel so, wie Apple Mail es versteht. Die neue Kopie kommt zurück ins
 Postfach, weiterhin verschlüsselt. Das Original bleibt in einem eigenen
 Ordner erhalten. Ab dann lässt sich die Mail auf Mac, iPhone und iPad ganz
 normal lesen.
+
+Ein zweiter, verwandter Fall: Die Mailserver mancher Unternehmen hängen an
+jede ausgehende Mail einen rechtlichen Hinweis an, einen Disclaimer. Eine
+verschlüsselte Mail lässt sich nicht verändern. Also steckt der Server die
+ganze verschlossene Kiste in einen neuen, offenen Umschlag und schreibt den
+Disclaimer darauf. Apple Mail zeigt Ihnen nur diesen Umschlag.
+`smime-rewrap` nimmt die Kiste heraus und legt sie so ins Postfach, wie sie
+verschickt wurde. Der Umschlag mit dem Disclaimer kommt in den eigenen
+Ordner.
 
 ## Inhalt
 
@@ -88,6 +101,22 @@ Steht dort `rsaesOaep (1.2.840.113549.1.1.7)` (typischerweise mit
 SHA-256/MGF1-SHA-256), und gibt es für Ihr eigenes Zertifikat keinen
 Eintrag mit `rsaEncryption`, dann betrifft Sie das Problem.
 
+### Verschlüsselte Mail hinter einem Disclaimer
+
+Manche Organisationen hängen per Serverregel an jede ausgehende Mail einen
+Disclaimer an, zum Beispiel mit einer Disclaimer-Regel in Microsoft
+Exchange. Eine verschlüsselte Mail lässt sich nicht verändern. Mit der
+Ersatzaktion „Wrap“ (Umschließen) erzeugt der Server dann eine neue,
+unverschlüsselte Mail. Sie hat denselben Absender, denselben Betreff und
+dieselbe Message-ID, den Disclaimer als Text und das unveränderte,
+verschlüsselte Original als angehängte Nachricht (`message/rfc822`). Apple
+Mail zeigt nur den Disclaimer, der verschlüsselte Inhalt scheint zu fehlen.
+
+`smime-rewrap` erkennt solche Hüllen und ersetzt sie durch das enthaltene
+Original (siehe [Funktionsweise](#funktionsweise)). Auch hier liegt die
+eigentliche Lösung beim Absender: Seine Disclaimer-Regel sollte
+verschlüsselte Mails auslassen.
+
 ## Funktionsweise
 
 `smime-rewrap` läuft als LaunchAgent alle 5 Minuten und arbeitet per IMAP
@@ -124,6 +153,31 @@ direkt im Postfach:
 Weil die innere Nachricht byte-genau erhalten bleibt, zeigt Apple Mail die
 S/MIME-Signatur des Absenders weiterhin als gültig an.
 
+**Disclaimer-Hüllen** werden im selben Lauf behandelt. Als Hülle gilt eine
+Mail nur, wenn alles zutrifft:
+
+- Sie ist `multipart/mixed`.
+- Sie enthält außer genau einer angehängten Nachricht nur Text, den
+  Disclaimer.
+- Die angehängte Nachricht ist S/MIME-verschlüsselt, und zwar an eines
+  Ihrer Zertifikate.
+- Absender und Message-ID stimmen innen und außen überein.
+
+Eine Mail, die jemand als Anhang weiterleitet, hat eine eigene Message-ID
+und bleibt unangetastet.
+
+Das enthaltene Original tritt dann an die Stelle der Hülle, mit deren
+Markierungen und Eingangsdatum. Sein verschlüsselter Inhalt bleibt
+unverändert. Nutzt es nur OAEP, wird es wie oben beschrieben umverpackt.
+Sonst prüft smime-rewrap nur, dass Ihr Schlüssel es öffnet. Die Hülle samt
+Disclaimer kommt in den Archivordner.
+
+Damit nicht jede Mail mit Anhang heruntergeladen werden muss, fragt
+smime-rewrap beim Server zuerst nur die Struktur der Mail ab
+(`BODYSTRUCTURE`). In einer kleinen Statusdatei merkt es sich pro Ordner,
+bis zu welcher Mail es schon nachgesehen hat. Mit `unwrap = no` lässt sich
+das abschalten.
+
 ## Installation
 
 ### Voraussetzungen
@@ -152,7 +206,7 @@ oder nur die einzelne Datei laden und mit `python3 smime_rewrap.py …`
 aufrufen:
 
 ```bash
-mkdir -p ~/bin && curl -fsSL -o ~/bin/smime_rewrap.py https://raw.githubusercontent.com/7hdmm9pp2w-code/apple-mail-oaep-fix/v0.2.0/smime_rewrap.py
+mkdir -p ~/bin && curl -fsSL -o ~/bin/smime_rewrap.py https://raw.githubusercontent.com/7hdmm9pp2w-code/apple-mail-oaep-fix/v0.3.0/smime_rewrap.py
 ```
 
 Die Beispiele unten verwenden `smime-rewrap`; mit der Einzeldatei steht dort
@@ -272,7 +326,7 @@ eintreffen.
 #### b) Konfiguration anlegen
 
 ```bash
-curl -fsSL -o ~/.config/smime-rewrap/config.ini https://raw.githubusercontent.com/7hdmm9pp2w-code/apple-mail-oaep-fix/v0.2.0/examples/config.example.ini
+curl -fsSL -o ~/.config/smime-rewrap/config.ini https://raw.githubusercontent.com/7hdmm9pp2w-code/apple-mail-oaep-fix/v0.3.0/examples/config.example.ini
 open -e ~/.config/smime-rewrap/config.ini
 ```
 
@@ -353,9 +407,11 @@ kommentiertes Beispiel liegt in
 | `[general]` | `rewrap_identity` | erste Identität | Identität, an die neu verschlüsselt wird |
 | | `key_keychain_service` | `smime-rewrap-key` | Schlüsselbund-Dienst der Passphrasen |
 | | `legacy_rewrap_headers` | (leer) | weitere Kennzeichnungs-Kopfzeilen einer früheren Einrichtung |
+| | `unwrap` | `yes` | verschlüsselte Mails aus Disclaimer-Hüllen auspacken |
 | | `openssl` | automatisch | Pfad zu OpenSSL 3 |
 | | `log_file` | `~/Library/Logs/smime-rewrap.log` | |
 | | `lock_file` | `~/Library/Caches/smime-rewrap.lock` | |
+| | `state_file` | `~/Library/Caches/smime-rewrap.state.json` | welche Mails schon auf Hüllen geprüft sind; darf gelöscht werden |
 | | `notify` | `yes` | macOS-Mitteilungen |
 | `[launchd]` | `label` | `io.github.7hdmm9pp2w-code.smime-rewrap` | Label des LaunchAgent |
 | | `interval` | `300` | Sekunden zwischen zwei Läufen |
@@ -473,6 +529,12 @@ dann erneut.
 Kopie und archiviertes Original haben dieselbe Message-ID. Manche Clients
 zeigen beide im selben Thread.
 
+#### Wo ist der Disclaimer geblieben?
+
+Packt smime-rewrap eine Disclaimer-Hülle aus, bleibt der Disclaimer mit der
+Hülle im Archivordner. Im Posteingang liegt die Mail, die der Absender
+geschrieben hat.
+
 #### Funktioniert die Kopie auch in Outlook, Thunderbird und anderen?
 
 Ja, sie ist eine gewöhnliche S/MIME-Mail, die jeder S/MIME-Client lesen
@@ -480,8 +542,8 @@ kann. Nötig ist das Tool aber nur für Apple Mail.
 
 ## Bekannte Grenzen
 
-- Nur S/MIME auf oberster MIME-Ebene. Eine als Anhang weitergeleitete
-  `.p7m` wird nicht behandelt.
+- Nur S/MIME auf oberster MIME-Ebene oder in einer Disclaimer-Hülle. Eine
+  `.p7m`, die jemand als Anhang weiterleitet, wird nicht behandelt.
 - Ordnernamen mit Nicht-ASCII-Zeichen (IMAP modified UTF-7) werden nicht
   unterstützt.
 - AuthEnvelopedData (AES-GCM, RFC 5083) und KeyAgreeRecipientInfo (ECDH)

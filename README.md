@@ -11,6 +11,10 @@ IMAP mailbox, so they become readable on every Mac, iPhone and iPad that
 uses the mailbox. The messages stay encrypted on the server, and the
 sender's signature stays valid.
 
+It also unwraps encrypted messages that the sender's mail server packed
+into a new message together with its legal disclaimer, so that Apple Mail
+shows only the disclaimer.
+
 A single Python file (standard library only) plus OpenSSL 3. macOS.
 
 ## In plain words
@@ -31,6 +35,13 @@ unchanged letter into a new locked box and seals the key the way Apple Mail
 understands. The new copy goes back into your mailbox, still encrypted. The
 original is kept in a separate folder. From then on you can read the
 message on your Mac, iPhone and iPad as usual.
+
+A second, related case: some companies' mail servers attach a legal
+disclaimer to every outgoing email. An encrypted email cannot be changed,
+so the server puts the whole locked box into a new, unlocked envelope and
+writes the disclaimer on it. Apple Mail shows you only that envelope.
+`smime-rewrap` takes the box out and puts it back into your mailbox as it
+was sent. The envelope with the disclaimer goes to the separate folder.
 
 ## Contents
 
@@ -84,6 +95,21 @@ If you see `rsaesOaep (1.2.840.113549.1.1.7)` (typically with
 SHA-256/MGF1-SHA-256 parameters), and no `rsaEncryption` entry for your own
 certificate, this is your problem.
 
+### Encrypted message hidden behind a disclaimer
+
+Some organisations add a legal disclaimer to every outgoing message with a
+server rule, for example a Microsoft Exchange disclaimer rule. An encrypted
+message cannot be changed. With the fallback action "Wrap", the server then
+creates a new, unencrypted message with the same sender, subject and
+Message-ID, the disclaimer as its text and the untouched encrypted original
+as an attached message (`message/rfc822`). Apple Mail shows only the
+disclaimer, and the encrypted content seems to be missing.
+
+`smime-rewrap` recognises such wrappers and replaces them with the embedded
+original (see [How it works](#how-it-works)). Here, too, the real fix is
+on the sender's side: their disclaimer rule should leave encrypted
+messages alone.
+
 ## How it works
 
 `smime-rewrap` runs as a LaunchAgent every 5 minutes and works directly in
@@ -117,6 +143,29 @@ the mailbox over IMAP:
 Because the inner message is preserved byte-for-byte, Apple Mail keeps
 showing the sender's S/MIME signature as valid.
 
+**Disclaimer wrappers** are handled in the same run. A message counts as a
+wrapper only if all of this holds:
+
+- It is `multipart/mixed`.
+- Apart from exactly one attached message, it contains nothing but text
+  (the disclaimer).
+- The attached message is S/MIME encrypted to one of your certificates.
+- Sender and Message-ID are the same inside and outside.
+
+A message that someone forwards as an attachment has its own Message-ID and
+is left alone.
+
+The embedded original then takes the wrapper's place, with the wrapper's
+flags and received date. Its encrypted content is not touched. If it uses
+OAEP only, it is re-wrapped as described above. Otherwise smime-rewrap only
+checks that your key opens it. The wrapper, including the disclaimer, goes
+to the archive folder.
+
+To find wrappers without downloading every message with an attachment,
+smime-rewrap first asks the server only for the message structure
+(`BODYSTRUCTURE`). It remembers in a small state file per folder up to
+which message it has looked. Set `unwrap = no` to switch this off.
+
 ## Installation
 
 ### Requirements
@@ -144,7 +193,7 @@ pipx install git+https://github.com/7hdmm9pp2w-code/apple-mail-oaep-fix
 or just download the single file and run it with `python3 smime_rewrap.py …`:
 
 ```bash
-mkdir -p ~/bin && curl -fsSL -o ~/bin/smime_rewrap.py https://raw.githubusercontent.com/7hdmm9pp2w-code/apple-mail-oaep-fix/v0.2.0/smime_rewrap.py
+mkdir -p ~/bin && curl -fsSL -o ~/bin/smime_rewrap.py https://raw.githubusercontent.com/7hdmm9pp2w-code/apple-mail-oaep-fix/v0.3.0/smime_rewrap.py
 ```
 
 The examples below use `smime-rewrap`; with the single file, use
@@ -258,7 +307,7 @@ Keep older identities (for example an expired certificate) as additional
 #### b) Create the configuration
 
 ```bash
-curl -fsSL -o ~/.config/smime-rewrap/config.ini https://raw.githubusercontent.com/7hdmm9pp2w-code/apple-mail-oaep-fix/v0.2.0/examples/config.example.ini
+curl -fsSL -o ~/.config/smime-rewrap/config.ini https://raw.githubusercontent.com/7hdmm9pp2w-code/apple-mail-oaep-fix/v0.3.0/examples/config.example.ini
 open -e ~/.config/smime-rewrap/config.ini
 ```
 
@@ -337,9 +386,11 @@ commented example is in
 | `[general]` | `rewrap_identity` | first identity | identity that copies are re-encrypted to |
 | | `key_keychain_service` | `smime-rewrap-key` | keychain service of key passphrases |
 | | `legacy_rewrap_headers` | (empty) | additional marker headers of an earlier setup |
+| | `unwrap` | `yes` | unwrap encrypted messages from disclaimer wrappers |
 | | `openssl` | auto | path to OpenSSL 3 |
 | | `log_file` | `~/Library/Logs/smime-rewrap.log` | |
 | | `lock_file` | `~/Library/Caches/smime-rewrap.lock` | |
+| | `state_file` | `~/Library/Caches/smime-rewrap.state.json` | which messages were checked for wrappers; safe to delete |
 | | `notify` | `yes` | macOS notifications |
 | `[launchd]` | `label` | `io.github.7hdmm9pp2w-code.smime-rewrap` | LaunchAgent label |
 | | `interval` | `300` | seconds between runs |
@@ -451,6 +502,12 @@ The reason is in the log. After fixing it, run `smime-rewrap
 The copy and the archived original have the same Message-ID. Some clients
 show both in the same thread.
 
+#### Where did the disclaimer go?
+
+When smime-rewrap unwraps a disclaimer wrapper, the disclaimer stays with
+the wrapper in the archive folder. The message in your inbox is the one
+the sender wrote.
+
 #### Does the copy work in Outlook, Thunderbird and others?
 
 Yes, it is a standard S/MIME message that any S/MIME client can read. The
@@ -458,8 +515,8 @@ tool is only needed for Apple Mail, though.
 
 ## Known limitations
 
-- Only S/MIME on the top MIME level. A `.p7m` forwarded as an attachment is
-  not handled.
+- Only S/MIME on the top MIME level or inside a disclaimer wrapper. A
+  `.p7m` that someone forwards as an attachment is not handled.
 - Folder names with non-ASCII characters (IMAP modified UTF-7) are not
   supported.
 - AuthEnvelopedData (AES-GCM, RFC 5083) and KeyAgreeRecipientInfo (ECDH)

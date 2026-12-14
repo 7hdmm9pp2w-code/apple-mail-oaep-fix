@@ -14,6 +14,12 @@ The inner message (including the sender's S/MIME signature) is kept
 byte-for-byte, so Apple Mail still shows the signature as valid. The message
 stays encrypted on the server.
 
+Some mail servers cannot add their disclaimer to an encrypted message and
+wrap it instead: a new, unencrypted message with the disclaimer text and the
+encrypted original as an attached message. Apple Mail then shows only the
+disclaimer. smime-rewrap unwraps such messages (and re-wraps the embedded
+one if it uses RSAES-OAEP). The wrapper goes to the archive folder.
+
 Requirements: Python 3.9+ (standard library only) and OpenSSL 3
 (brew install openssl@3; the LibreSSL shipped with macOS cannot do OAEP).
 
@@ -37,6 +43,7 @@ import configparser
 import datetime
 import email
 import email.policy
+import email.utils
 import fcntl
 import getpass
 import imaplib
@@ -44,6 +51,7 @@ import json
 import logging
 import os
 import plistlib
+import quopri
 import re
 import shutil
 import ssl
@@ -51,7 +59,7 @@ import subprocess
 import sys
 import tempfile
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 DEFAULT_LAUNCHD_LABEL = "io.github.7hdmm9pp2w-code.smime-rewrap"
 CONFIG_ENV = "SMIME_REWRAP_CONFIG"
@@ -100,10 +108,13 @@ SCHEMA = {
         "key_keychain_service": ("key_keychain_service", "str",
                                  "smime-rewrap-key"),
         "legacy_rewrap_headers": ("legacy_rewrap_headers", "list", []),
+        "unwrap": ("unwrap", "bool", True),
         "openssl": ("openssl", "path", ""),
         "log_file": ("log_file", "path", "~/Library/Logs/smime-rewrap.log"),
         "lock_file": ("lock_file", "path",
                       "~/Library/Caches/smime-rewrap.lock"),
+        "state_file": ("state_file", "path",
+                       "~/Library/Caches/smime-rewrap.state.json"),
         "notify": ("notify", "bool", True),
     },
     "launchd": {
@@ -476,6 +487,110 @@ def is_smime_encrypted(fields) -> bool:
                           "application/x-pkcs7-mime"))
 
 
+# ----------------------------------------------------------------------------
+#  Disclaimer wrappers
+# ----------------------------------------------------------------------------
+def mime_param(value: str, name: str) -> str:
+    m = re.search(r';\s*%s\s*=\s*(?:"([^"]*)"|([^\s;]+))' % re.escape(name),
+                  value, re.I)
+    if not m:
+        return ""
+    return m.group(1) if m.group(1) is not None else m.group(2)
+
+
+def split_multipart(body: bytes, boundary: str):
+    """[(fields, body), ...] of a multipart body, or None if malformed."""
+    delim = re.escape(b"--" + boundary.encode("ascii", "replace"))
+    marks = list(re.finditer(rb"(?m)^" + delim + rb"(--)?[ \t]*\r?$", body))
+    if not any(mk.group(1) for mk in marks):
+        return None                                 # no closing delimiter
+    parts = []
+    for a, z in zip(marks, marks[1:]):
+        if a.group(1):
+            break
+        chunk = re.sub(rb"\A\r?\n", b"", body[a.end():z.start()])
+        chunk = re.sub(rb"\r?\n\Z", b"", chunk)
+        if re.match(rb"\r?\n", chunk):              # part without headers
+            parts.append(([], re.sub(rb"\A\r?\n", b"", chunk)))
+            continue
+        try:
+            parts.append(split_message(chunk))
+        except RewrapError:
+            return None
+    return parts
+
+
+def _is_disclaimer(fields, body) -> bool:
+    """Plain or HTML text (also as multipart/alternative), no attachment."""
+    ct = header_value(fields, b"content-type") or "text/plain"
+    if ct.lower().startswith(("text/plain", "text/html")):
+        disp = header_value(fields, b"content-disposition").lower()
+        return not disp.startswith("attachment") and not mime_param(ct, "name")
+    if ct.lower().startswith("multipart/alternative") and \
+            mime_param(ct, "boundary"):
+        parts = split_multipart(body, mime_param(ct, "boundary"))
+        return bool(parts) and all(_is_disclaimer(f, b) for f, b in parts)
+    return False
+
+
+def _address(value: str) -> str:
+    return email.utils.parseaddr(value)[1].lower()
+
+
+def unwrap_wrapper(fields, body):
+    """(fields, body) of the embedded original if this is a disclaimer
+    wrapper, else None.
+
+    Some mail servers (for example Microsoft Exchange disclaimer rules with
+    the fallback action "Wrap") cannot add their disclaimer to an encrypted
+    message. They wrap it instead: a new multipart/mixed message with the
+    disclaimer text and the untouched original as message/rfc822. Recognised
+    strictly: apart from the embedded message only disclaimer text, the
+    embedded message is S/MIME encrypted, and sender and Message-ID are the
+    same inside and outside. A message forwarded as an attachment has a
+    Message-ID of its own and is left alone.
+    """
+    ct = header_value(fields, b"content-type")
+    boundary = mime_param(ct, "boundary")
+    if not ct.lower().startswith("multipart/mixed") or not boundary:
+        return None
+    parts = split_multipart(body, boundary)
+    if not parts:
+        return None
+    inner = None
+    for pf, pb in parts:
+        pct = (header_value(pf, b"content-type") or "text/plain").lower()
+        if pct.startswith("message/rfc822"):
+            if inner is not None:
+                return None                         # more than one message
+            cte = header_value(pf, b"content-transfer-encoding").lower()
+            try:
+                if cte == "base64":
+                    pb = base64.b64decode(re.sub(rb"\s+", b"", pb))
+                elif cte == "quoted-printable":
+                    pb = quopri.decodestring(pb)
+            except ValueError:
+                return None
+            inner = pb
+        elif not _is_disclaimer(pf, pb):
+            return None                             # other attachments
+    if inner is None:
+        return None
+    try:
+        inner_fields, inner_body = split_message(inner)
+    except RewrapError:
+        return None
+    if not is_smime_encrypted(inner_fields):
+        return None
+    sender = _address(header_value(fields, b"from"))
+    if not sender or sender != _address(header_value(inner_fields, b"from")):
+        return None
+    mid = header_value(fields, b"message-id")
+    if not mid or mid != header_value(inner_fields, b"message-id"):
+        return None
+    return inner_fields, inner_body
+
+
 def run_openssl(args, stdin: bytes = b"") -> subprocess.CompletedProcess:
     return subprocess.run([find_openssl()] + args, input=stdin,
                           capture_output=True)
@@ -510,14 +625,38 @@ def encrypt_pkcs1(plain: bytes, cert: str, tmp: str) -> bytes:
         return f.read()
 
 
+def first_decrypting(der: bytes, idents: list, tmp: str):
+    """(plaintext, identity) for the first identity that decrypts der."""
+    errors = []
+    for idt in idents:
+        try:
+            return decrypt(der, idt, tmp), idt
+        except RewrapError as e:
+            errors.append(str(e))
+    raise RewrapError("; ".join(errors))
+
+
+ACTIONS = {"rewrap": "rewrapped", "unwrap": "unwrapped",
+           "unwrap and rewrap": "unwrapped and rewrapped"}
+
+
 def process_raw(raw: bytes, identities: list):
-    """Return ("skip", reason) or ("rewrap", new_message, info)."""
+    """Return ("skip", reason) or ("rewrap", new_message, info).
+
+    info["action"] is "rewrap", "unwrap" or "unwrap and rewrap".
+    """
     fields, body = split_message(raw)
     markers = marker_headers()
     if any(field_name(f) in markers for f in fields):
         return "skip", "already rewrapped"
+    wrapped = False
     if not is_smime_encrypted(fields):
-        return "skip", "not an encrypted S/MIME message"
+        inner = unwrap_wrapper(fields, body) if CONFIG.get("unwrap", True) \
+            else None
+        if inner is None:
+            return "skip", "not an encrypted S/MIME message"
+        fields, body = inner
+        wrapped = True
 
     cte = header_value(fields, b"content-transfer-encoding").lower()
     if cte == "base64":
@@ -534,41 +673,41 @@ def process_raw(raw: bytes, identities: list):
     mine = [(ri, idt) for ri in ris for idt in identities if idt.matches(ri)]
     if not mine:
         return "skip", "not encrypted to any of my certificates"
-    if any(ri["alg"] == OID_RSA for ri, _ in mine):
+    pkcs1 = [idt for ri, idt in mine if ri["alg"] == OID_RSA]
+    if pkcs1 and not wrapped:
         return "skip", "PKCS#1 v1.5 recipient present, Apple Mail can read it"
     oaep = [idt for ri, idt in mine if ri["alg"] == OID_OAEP]
-    if not oaep:
+    if not pkcs1 and not oaep:
         return "skip", "unknown key transport algorithm"
-
-    rewrap_ident = next((i for i in identities
-                         if i.name == CONFIG["rewrap_identity"]), None)
-    if rewrap_ident is None:
-        raise RewrapError("rewrap identity %s is not usable (key or "
-                          "certificate missing)" % CONFIG["rewrap_identity"])
 
     with tempfile.TemporaryDirectory(prefix="smime-rewrap-") as tmp:
         os.chmod(tmp, 0o700)
-        plain, used, errors = None, None, []
-        for idt in oaep:
-            try:
-                plain = decrypt(der, idt, tmp)
-                used = idt
-                break
-            except RewrapError as e:
-                errors.append(str(e))
-        if plain is None:
-            raise RewrapError("; ".join(errors))
+        if pkcs1:
+            # Unwrap only: Apple Mail can read the embedded message as it is.
+            # Cross-check that one of our keys really opens it.
+            _, used = first_decrypting(der, pkcs1, tmp)
+            new_der, action, what = der, "unwrap", "unwrapped"
+        else:
+            rewrap_ident = next((i for i in identities
+                                 if i.name == CONFIG["rewrap_identity"]), None)
+            if rewrap_ident is None:
+                raise RewrapError(
+                    "rewrap identity %s is not usable (key or certificate "
+                    "missing)" % CONFIG["rewrap_identity"])
+            plain, used = first_decrypting(der, oaep, tmp)
+            new_der = encrypt_pkcs1(plain, rewrap_ident.cert, tmp)
 
-        new_der = encrypt_pkcs1(plain, rewrap_ident.cert, tmp)
-
-        # Cross-check: the new structure must carry PKCS#1 v1.5 for our own
-        # certificate and decrypt to exactly the same plaintext
-        _, new_ris = cms_recipients(new_der)
-        if not any(rewrap_ident.matches(r) and r["alg"] == OID_RSA
-                   for r in new_ris):
-            raise RewrapError("cross-check: no PKCS#1 v1.5 recipient")
-        if decrypt(new_der, rewrap_ident, tmp) != plain:
-            raise RewrapError("cross-check: plaintext differs")
+            # Cross-check: the new structure must carry PKCS#1 v1.5 for our
+            # own certificate and decrypt to exactly the same plaintext
+            _, new_ris = cms_recipients(new_der)
+            if not any(rewrap_ident.matches(r) and r["alg"] == OID_RSA
+                       for r in new_ris):
+                raise RewrapError("cross-check: no PKCS#1 v1.5 recipient")
+            if decrypt(new_der, rewrap_ident, tmp) != plain:
+                raise RewrapError("cross-check: plaintext differs")
+            action, what = "rewrap", "rsaes-oaep -> rsa-pkcs1v15"
+            if wrapped:
+                action, what = "unwrap and rewrap", "unwrapped, " + what
 
     strip = STRIP_HEADERS | markers
     kept = [f for f in fields if field_name(f) not in strip]
@@ -581,12 +720,12 @@ def process_raw(raw: bytes, identities: list):
          b'\tname="smime.p7m"'],
         [b"Content-Transfer-Encoding: base64"],
         [b'Content-Disposition: attachment; filename="smime.p7m"'],
-        [("%s: rsaes-oaep -> rsa-pkcs1v15 (%s); %s" % (
-            REWRAP_HEADER, used.name, stamp)).encode()],
+        [("%s: %s (%s); %s" % (
+            REWRAP_HEADER, what, used.name, stamp)).encode()],
     ]
     b64 = base64.encodebytes(new_der).replace(b"\n", b"\r\n")
     new_raw = b"\r\n".join(b"\r\n".join(f) for f in kept) + b"\r\n\r\n" + b64
-    return "rewrap", new_raw, {"decrypted_with": used.name}
+    return "rewrap", new_raw, {"decrypted_with": used.name, "action": action}
 
 
 def describe(raw: bytes) -> str:
@@ -684,11 +823,102 @@ def add_keywords(m, uid: bytes, *kws: str) -> None:
     m.uid("STORE", uid, "+FLAGS.SILENT", "(%s)" % " ".join(kws))
 
 
+# Disclaimer wrappers are found in two steps. The server's BODYSTRUCTURE
+# shows, without downloading anything, whether a multipart/mixed message
+# contains an embedded message with an S/MIME part; only those are fetched
+# and checked exactly. The state file remembers per folder up to which UID
+# this was done, so each message is looked at once. Losing the state file
+# costs one more look at the look-back period, nothing else.
+WRAP_STRUCTURE = re.compile(
+    rb'"MESSAGE"\s+"RFC822".*?"APPLICATION"\s+"(?:X-)?PKCS7-MIME"',
+    re.I | re.S)
+
+
+def parse_wrap_fetch(data) -> list:
+    """UIDs from a UID FETCH (UID BODYSTRUCTURE) response that may be
+    disclaimer wrappers."""
+    records = []
+    for item in data or []:
+        if isinstance(item, tuple):
+            head, literal = item[0], item[1]
+        elif isinstance(item, bytes):
+            head, literal = item, b""
+        else:
+            continue
+        if head[:1].isdigit():                  # "<seq> (UID ..." starts one
+            records.append([head, literal])
+        elif records:                           # continuation after a literal
+            records[-1] += [head, literal]
+    found = []
+    for parts in records:
+        uid = re.search(rb"\bUID (\d+)", b" ".join(parts[0::2]))
+        if uid and WRAP_STRUCTURE.search(b" ".join(parts)):
+            found.append(uid.group(1))
+    return found
+
+
+def load_state() -> dict:
+    try:
+        with open(CONFIG["state_file"], encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_state(state: dict) -> None:
+    path = CONFIG["state_file"]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def state_key(folder: str) -> str:
+    return "%s@%s:%d/%s" % (CONFIG["imap_user"], CONFIG["imap_host"],
+                            CONFIG["imap_port"], folder)
+
+
+def uidvalidity(m) -> str:
+    _, data = m.response("UIDVALIDITY")
+    value = data[-1] if data else None
+    return value.decode() if isinstance(value, bytes) else str(value or "")
+
+
+def wrap_candidates(m, folder: str, state: dict):
+    """(UIDs that may be disclaimer wrappers, new state entry)."""
+    typ, data = m.uid("SEARCH", "UNKEYWORD", KW_CHECKED,
+                      "UNKEYWORD", KW_FAILED,
+                      "SINCE", imap_date(CONFIG["lookback_days"]),
+                      "HEADER", "Content-Type", "multipart/mixed")
+    uids = data[0].split() if typ == "OK" and data and data[0] else []
+    validity = uidvalidity(m)
+    entry = state.get(state_key(folder))
+    last = 0
+    if isinstance(entry, dict) and entry.get("uidvalidity") == validity \
+            and isinstance(entry.get("last_uid"), int) \
+            and not CONFIG.get("rescan"):
+        last = entry["last_uid"]
+    new = [u for u in uids if int(u) > last]
+    found = []
+    for i in range(0, len(new), 200):
+        typ, resp = m.uid("FETCH", b",".join(new[i:i + 200]).decode(),
+                          "(UID BODYSTRUCTURE)")
+        if typ != "OK":
+            raise RewrapError("[%s] FETCH BODYSTRUCTURE failed" % folder)
+        found += parse_wrap_fetch(resp)
+    top = max([last] + [int(u) for u in uids])
+    return found, {"uidvalidity": validity, "last_uid": top}
+
+
 def run_mailbox(dry_run: bool) -> int:
     identities = load_identities()
     m = imap_connect()
     has_move = "MOVE" in m.capabilities
     archive = CONFIG["archive_folder"]
+    state = load_state()
     done = []
     try:
         if not dry_run:
@@ -707,9 +937,14 @@ def run_mailbox(dry_run: bool) -> int:
                               "SINCE", imap_date(CONFIG["lookback_days"]),
                               "HEADER", "Content-Type", "pkcs7-mime")
             uids = data[0].split() if typ == "OK" and data and data[0] else []
+            new_entry, pending = None, []      # pending: try again next run
+            if CONFIG["unwrap"]:
+                wraps, new_entry = wrap_candidates(m, folder, state)
+                uids = sorted(set(uids) | set(wraps), key=int)
             for uid in uids:
                 raw, flags, idate = fetch(m, uid)
                 if raw is None:
+                    pending.append(uid)
                     continue
                 label = describe(raw)
                 if KW_REWRAPPED in flags:
@@ -732,7 +967,7 @@ def run_mailbox(dry_run: bool) -> int:
 
                 new_raw, info = res[1], res[2]
                 if dry_run:
-                    log.info("[%s] WOULD rewrap (%s): %s", folder,
+                    log.info("[%s] WOULD %s (%s): %s", folder, info["action"],
                              info["decrypted_with"], label)
                     done.append(label)
                     continue
@@ -743,6 +978,7 @@ def run_mailbox(dry_run: bool) -> int:
                 if typ != "OK":
                     log.error("[%s] APPEND failed, original kept: %s",
                               folder, label)
+                    pending.append(uid)
                     continue
                 add_keywords(m, uid, KW_CHECKED)
                 if has_move:
@@ -753,22 +989,30 @@ def run_mailbox(dry_run: bool) -> int:
                                 "stays in the folder as well")
                 if typ != "OK":
                     log.warning("original could not be moved: %s", label)
-                log.info("[%s] rewrapped (%s): %s", folder,
+                log.info("[%s] %s (%s): %s", folder, ACTIONS[info["action"]],
                          info["decrypted_with"], label)
                 done.append(label)
+            if new_entry is not None and not dry_run:
+                if pending:     # keep unfinished messages ahead of last_uid
+                    new_entry["last_uid"] = min(
+                        [new_entry["last_uid"]] + [int(u) - 1 for u in pending])
+                state[state_key(folder)] = new_entry
+                save_state(state)
     finally:
         try:
             m.logout()
         except Exception:
             pass
     if done and not dry_run:
-        notify("S/MIME rewrapped (%d)" % len(done), "; ".join(done))
+        notify("S/MIME: %d message(s) made readable" % len(done),
+               "; ".join(done))
     return len(done)
 
 
 def retry_failed() -> int:
     """Remove $SmimeFailed so that the next run tries those messages again."""
     m = imap_connect()
+    state = load_state()
     total = 0
     try:
         for folder in CONFIG["folders"]:
@@ -782,6 +1026,10 @@ def retry_failed() -> int:
             if uids:
                 m.uid("STORE", b",".join(uids).decode(), "-FLAGS.SILENT",
                       "(%s)" % KW_FAILED)
+                # Failed disclaimer wrappers lie below the remembered UID:
+                # look at the whole look-back period again
+                if state.pop(state_key(folder), None) is not None:
+                    save_state(state)
             log.info("[%s] %d message(s) will be retried on the next run",
                      folder, len(uids))
             total += len(uids)
@@ -817,6 +1065,8 @@ def selftest() -> bool:
 
     print("Configuration")
     line(True, CONFIG["config_path"])
+    info("disclaimer wrappers are %s" % (
+        "unwrapped" if CONFIG["unwrap"] else "left alone (unwrap = no)"))
 
     print("OpenSSL")
     try:
@@ -1354,6 +1604,7 @@ def main(argv=None) -> int:
         return 1
     if a.days:
         CONFIG["lookback_days"] = a.days
+        CONFIG["rescan"] = True       # look at the whole period once more
     if a.folder:
         CONFIG["folders"] = a.folder
 
@@ -1389,8 +1640,8 @@ def main(argv=None) -> int:
                                  count=1)
         with open(out, "wb") as f:
             f.write(res[1])
-        log.info("written: %s (decrypted with %s)", out,
-                 res[2]["decrypted_with"])
+        log.info("written: %s (%s, decrypted with %s)", out,
+                 ACTIONS[res[2]["action"]], res[2]["decrypted_with"])
         return 0
 
     os.makedirs(os.path.dirname(CONFIG["lock_file"]), exist_ok=True)
@@ -1406,7 +1657,7 @@ def main(argv=None) -> int:
             return 0
         n = run_mailbox(dry_run=a.dry_run)
         if a.dry_run:
-            log.info("dry run: %d message(s) would be rewrapped", n)
+            log.info("dry run: %d message(s) would be changed", n)
     except (RewrapError, imaplib.IMAP4.error, OSError) as e:
         log.error("%s", e)
         return 0 if a.run and not interactive else 1
